@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hyperbolic2346/gatehouse/internal/api"
 	"github.com/hyperbolic2346/gatehouse/internal/db"
@@ -136,6 +137,8 @@ func (s *Server) Start() error {
 	s.httpSrv = &http.Server{
 		Addr:    addr,
 		Handler: handler,
+		// Drop clients that connect and never finish sending their headers.
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	log.Printf("HTTP server listening on %s", addr)

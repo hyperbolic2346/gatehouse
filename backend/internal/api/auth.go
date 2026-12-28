@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"log"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +21,12 @@ import (
 type AuthHandler struct {
 	DB        *db.DB
 	JWTSecret string
+
+	limiter loginLimiter
 }
+
+// maxLoginBody is the largest login request read, in bytes.
+const maxLoginBody = 4 << 10
 
 // loginRequest is the expected JSON body for POST /api/login.
 type loginRequest struct {
@@ -73,13 +80,21 @@ func toUserResponse(u *db.User) userResponse {
 // with the authenticated user's info.
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLoginBody)).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
 
 	if req.Username == "" || req.Password == "" {
 		http.Error(w, `{"error":"username and password are required"}`, http.StatusBadRequest)
+		return
+	}
+
+	ip := clientIP(r)
+	if wait := h.limiter.begin(ip, req.Username); wait > 0 {
+		slog.Warn("login refused: too many failures", "username", req.Username, "ip", ip, "retry_after", wait.Round(time.Second))
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		writeJSONError(w, "too many failed logins; try again later", http.StatusTooManyRequests)
 		return
 	}
 
@@ -97,7 +112,9 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.DB.LogActivity(db.NewActivity(user, nil, db.ActionLogin, clientIP(r))); err != nil {
+	h.limiter.succeeded(ip, req.Username)
+
+	if err := h.DB.LogActivity(db.NewActivity(user, nil, db.ActionLogin, ip)); err != nil {
 		slog.Error("failed to log login", "error", err)
 	}
 
